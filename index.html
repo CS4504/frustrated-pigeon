@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Frustrated Pigeon</title>
+<meta name="claude:search" content="A slingshot physics game. Drag a cross pigeon back on an old TV aerial and launch it at plastic owls standing on crates and planks across a city rooftop. Eight levels with a level select screen, saved progress and sound effects. Flat, warm sunset colours.">
+<style>
+  html, body { margin: 0; height: 100%; background: #2b3140; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #stage { position: relative; }
+  canvas { display: block; touch-action: none; }
+  button { font: 600 16px system-ui, sans-serif; color: #fff; background: #a8401c; border: 0; border-radius: 6px; padding: 12px 20px; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  #tools { position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; }
+  #tools button { padding: max(8px, calc(12px * var(--s))) max(8px, calc(16px * var(--s))); font-size: max(11px, calc(18px * var(--s))); background: #2b3140; }
+  #panel { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: rgba(43, 49, 64, .72); color: #fff; text-align: center; }
+  #panel[hidden] { display: none; }
+  #panel p { margin: 0; font-size: 28px; font-weight: 700; }
+  #panel div { display: flex; gap: 12px; }
+  button.quiet { background: #59637a; }
+  /* --s is how much the 960 x 540 world is scaled, so the menu always fits. */
+  #menu { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: calc(26px * var(--s)); background: #2b3140; color: #fff; }
+  #menu[hidden] { display: none; }
+  #menu h1 { margin: 0; font-size: calc(40px * var(--s)); }
+  #levels { display: grid; grid-template-columns: repeat(4, calc(130px * var(--s))); gap: calc(18px * var(--s)); }
+  #levels button { height: calc(100px * var(--s)); padding: 0; font-size: calc(34px * var(--s)); line-height: 1.15; }
+  #levels small { display: block; font-size: calc(17px * var(--s)); font-weight: 600; }
+  #levels .done { background: #2f6f5e; }
+  #levels button:disabled { background: #3c4456; color: #a9b1c2; cursor: default; }
+  #back { font-size: max(12px, calc(20px * var(--s))); padding: calc(12px * var(--s)) calc(24px * var(--s)); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game" aria-label="Slingshot game. Drag the pigeon back and let go to launch it at the plastic owls."></canvas>
+  <div id="tools"><button id="soundButton">Sound: on</button><button id="openMenu">Levels</button><button id="retry">Restart level</button></div>
+  <div id="panel" hidden><p id="message" role="status"></p><div><button id="next"></button><button id="panelMenu" class="quiet">Levels</button></div></div>
+  <div id="menu" role="dialog" aria-label="Choose a level" hidden><h1>Frustrated Pigeon</h1><div id="levels"></div><button id="back" class="quiet">Back to game</button></div>
+</div>
+<script>
+// ---- Numbers to tweak ----
+const GRAVITY = 900;
+const POWER = 9;          // launch speed for each unit of pull
+const MAX_PULL = 110;     // how far back the pigeon can be dragged
+const PIGEON_WEIGHT = 1.2; // heavier pigeons knock more over
+const OWL_TOUGHNESS = 220; // how hard a knock an owl survives
+const PREVIEW_TIME = 0.6; // seconds of flight shown by the dots
+const VOLUME = 0.5;       // overall loudness, 0 to 1
+const UNLOCK_ALL = false; // set to true to try any level straight away
+
+// The world is always 960 x 540 and is scaled to fit the screen.
+const W = 960, H = 540, G = 480, R = 18;
+const ANCHOR = { x: 170, y: 360 };
+
+// ---- Levels: [kind, centre x, height above roof, width, height] ----
+const LEVELS = [
+  { pigeons: 3, items: [ // 1: first steps
+    ["crate", 620, 0, 60, 44], ["owl", 620, 44],
+    ["crate", 770, 0, 60, 44], ["crate", 770, 44, 60, 44], ["owl", 770, 88]
+  ]},
+  { pigeons: 2, items: [ // 2: three chimneys
+    ["plank", 580, 0, 34, 80], ["owl", 580, 80],
+    ["plank", 700, 0, 34, 120], ["owl", 700, 120],
+    ["plank", 820, 0, 34, 160], ["owl", 820, 160]
+  ]},
+  { pigeons: 4, items: [ // 3: behind the wall
+    ["crate", 560, 0, 48, 48], ["crate", 560, 48, 48, 48], ["crate", 560, 96, 48, 48], ["owl", 560, 144],
+    ["owl", 650, 0],
+    ["crate", 770, 0, 60, 60], ["owl", 770, 60]
+  ]},
+  { pigeons: 4, items: [ // 4: pyramid
+    ["crate", 620, 0, 50, 50], ["crate", 672, 0, 50, 50], ["crate", 724, 0, 50, 50], ["crate", 776, 0, 50, 50],
+    ["crate", 646, 50, 50, 50], ["crate", 698, 50, 50, 50], ["crate", 750, 50, 50, 50],
+    ["crate", 672, 100, 50, 50], ["crate", 724, 100, 50, 50],
+    ["owl", 698, 150], ["owl", 540, 0], ["owl", 860, 0]
+  ]},
+  { pigeons: 4, items: [ // 5: long bridge
+    ["plank", 560, 0, 26, 80], ["plank", 700, 0, 26, 80], ["plank", 840, 0, 26, 80],
+    ["plank", 630, 80, 138, 20], ["plank", 770, 80, 138, 20],
+    ["owl", 630, 0], ["owl", 770, 0], ["owl", 630, 100], ["owl", 770, 100]
+  ]},
+  { pigeons: 3, items: [ // 6: the shelter
+    ["plank", 600, 0, 24, 90], ["plank", 700, 0, 24, 90], ["plank", 650, 90, 140, 20],
+    ["owl", 650, 0], ["owl", 650, 110],
+    ["crate", 850, 0, 60, 60], ["owl", 850, 60]
+  ]},
+  { pigeons: 4, items: [ // 7: penthouse
+    ["plank", 655, 0, 20, 80], ["plank", 745, 0, 20, 80], ["plank", 700, 80, 130, 16],
+    ["plank", 660, 96, 18, 70], ["plank", 740, 96, 18, 70], ["plank", 700, 166, 116, 16],
+    ["plank", 665, 182, 16, 64], ["plank", 735, 182, 16, 64], ["plank", 700, 246, 100, 14],
+    ["owl", 700, 0], ["owl", 700, 96], ["owl", 700, 182], ["owl", 700, 260]
+  ]},
+  { pigeons: 4, items: [ // 8: the fortress
+    ["crate", 540, 0, 50, 50], ["crate", 540, 50, 50, 50],
+    ["plank", 640, 0, 28, 90], ["plank", 750, 0, 28, 90], ["plank", 695, 90, 150, 22],
+    ["plank", 660, 112, 20, 64], ["plank", 730, 112, 20, 64], ["plank", 695, 176, 110, 18],
+    ["owl", 695, 0], ["owl", 695, 112], ["owl", 695, 194], ["owl", 880, 0]
+  ]}
+];
+
+// ---- Physics: boxes and one circle, solved with small repeated pushes ----
+const STEP = 1 / 240;
+let bodies = [], memory = new Map(), nextId = 1;
+
+function makeBox(kind, x, bottom, w, h) {
+  const density = kind === "owl" ? 0.6 : 1, m = w * h * density;
+  return { id: nextId++, kind, x, y: bottom - h / 2, a: 0, vx: 0, vy: 0, w: 0, hw: w / 2, hh: h / 2,
+    bound: Math.hypot(w, h) / 2, im: 1 / m, ii: 12 / (m * (w * w + h * h)), asleep: true, still: 0, hit: 0 };
+}
+function makePigeon(x, y, vx, vy) {
+  const m = Math.PI * R * R * PIGEON_WEIGHT;
+  return { id: nextId++, kind: "pigeon", x, y, a: 0, vx, vy, w: 0, r: R, bound: R,
+    im: 1 / m, ii: 2 / (m * R * R), asleep: false, still: 0, hit: 0 };
+}
+const roof = { id: 0, kind: "roof", x: W / 2, y: G + 100, a: 0, vx: 0, vy: 0, w: 0, hw: 3000, hh: 100, bound: 4000, im: 0, ii: 0, asleep: true };
+
+function corners(b) {
+  const c = Math.cos(b.a), s = Math.sin(b.a);
+  return [[-b.hw, -b.hh], [b.hw, -b.hh], [b.hw, b.hh], [-b.hw, b.hh]]
+    .map(([x, y]) => ({ x: b.x + c * x - s * y, y: b.y + s * x + c * y }));
+}
+function edgeNormal(v, i) {
+  const p = v[i], q = v[(i + 1) % 4], l = Math.hypot(q.x - p.x, q.y - p.y);
+  return { x: (q.y - p.y) / l, y: -(q.x - p.x) / l };
+}
+function bestFace(va, vb) {
+  let best = { sep: -Infinity };
+  for (let i = 0; i < 4; i++) {
+    const n = edgeNormal(va, i);
+    let sep = Infinity;
+    for (const p of vb) sep = Math.min(sep, n.x * (p.x - va[i].x) + n.y * (p.y - va[i].y));
+    if (sep > best.sep) best = { sep, i, n };
+  }
+  return best;
+}
+function clip(points, nx, ny, limit) { // keep the part where dot(n, p) <= limit
+  const [p, q] = points, dp = nx * p.x + ny * p.y - limit, dq = nx * q.x + ny * q.y - limit, out = [];
+  if (dp <= 0) out.push(p);
+  if (dq <= 0) out.push(q);
+  if (dp * dq < 0) { const t = dp / (dp - dq); out.push({ x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y) }); }
+  return out;
+}
+function boxBox(a, b) {
+  const va = corners(a), vb = corners(b), fa = bestFace(va, vb);
+  if (fa.sep > 0) return [];
+  const fb = bestFace(vb, va);
+  if (fb.sep > 0) return [];
+  const flip = fb.sep > fa.sep + 0.5;
+  const ref = flip ? vb : va, inc = flip ? va : vb, { i, n } = flip ? fb : fa;
+  let k = 0, low = Infinity;
+  for (let j = 0; j < 4; j++) {
+    const m = edgeNormal(inc, j), d = m.x * n.x + m.y * n.y;
+    if (d < low) { low = d; k = j; }
+  }
+  const p = ref[i], q = ref[(i + 1) % 4], tx = -n.y, ty = n.x;
+  const e1 = tx * p.x + ty * p.y, e2 = tx * q.x + ty * q.y;
+  let pts = clip([inc[k], inc[(k + 1) % 4]], tx, ty, Math.max(e1, e2));
+  if (pts.length < 2) return [];
+  pts = clip(pts, -tx, -ty, -Math.min(e1, e2));
+  const s = flip ? -1 : 1, out = [];
+  for (const c of pts) {
+    const sep = n.x * (c.x - p.x) + n.y * (c.y - p.y);
+    if (sep <= 0) out.push({ x: c.x, y: c.y, nx: n.x * s, ny: n.y * s, pen: -sep });
+  }
+  return out;
+}
+function boxCircle(a, b) { // normal points from the box to the circle
+  const c = Math.cos(a.a), s = Math.sin(a.a), dx = b.x - a.x, dy = b.y - a.y;
+  const lx = c * dx + s * dy, ly = -s * dx + c * dy;
+  let px = Math.max(-a.hw, Math.min(a.hw, lx)), py = Math.max(-a.hh, Math.min(a.hh, ly));
+  let nx, ny, pen;
+  if (px === lx && py === ly) { // centre is inside the box
+    const ox = a.hw - Math.abs(lx), oy = a.hh - Math.abs(ly);
+    if (ox < oy) { nx = Math.sign(lx) || 1; ny = 0; px = nx * a.hw; pen = b.r + ox; }
+    else { nx = 0; ny = Math.sign(ly) || 1; py = ny * a.hh; pen = b.r + oy; }
+  } else {
+    const d = Math.hypot(lx - px, ly - py);
+    if (d > b.r) return [];
+    nx = (lx - px) / d; ny = (ly - py) / d; pen = b.r - d;
+  }
+  return [{ x: a.x + c * px - s * py, y: a.y + s * px + c * py, nx: c * nx - s * ny, ny: s * nx + c * ny, pen }];
+}
+
+function wake(b) { if (b.im) { b.asleep = false; b.still = 0; } }
+
+function physicsStep() {
+  for (const b of bodies) { if (!b.asleep) b.vy += GRAVITY * STEP; b.hit = 0; }
+
+  // Find everything that is touching. A moving body wakes what it touches.
+  const all = [roof, ...bodies], contacts = [], seen = new Map();
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
+    let a = all[i], b = all[j];
+    if (a.asleep && b.asleep) continue;
+    if (a.r) [a, b] = [b, a];
+    if (Math.hypot(a.x - b.x, a.y - b.y) > a.bound + b.bound) continue;
+    const pts = b.r ? boxCircle(a, b) : boxBox(a, b);
+    if (!pts.length) continue;
+    if (a.asleep && Math.hypot(b.vx, b.vy) > 12) wake(a);
+    if (b.asleep && Math.hypot(a.vx, a.vy) > 12) wake(b);
+    pts.forEach((c, k) => {
+      const key = a.id + ":" + b.id + ":" + k, old = memory.get(key);
+      Object.assign(c, { a, b, pn: 0, pt: 0 });
+      if (old && Math.hypot(old.x - c.x, old.y - c.y) < 4) { c.pn = old.pn; c.pt = old.pt; }
+      seen.set(key, c);
+      contacts.push(c);
+    });
+  }
+  memory = seen;
+
+  const push = (c, px, py) => {
+    const { a, b } = c;
+    a.vx -= px * c.ima; a.vy -= py * c.ima; a.w -= c.iia * (c.rax * py - c.ray * px);
+    b.vx += px * c.imb; b.vy += py * c.imb; b.w += c.iib * (c.rbx * py - c.rby * px);
+  };
+  const relative = c => ({
+    x: c.b.vx - c.b.w * c.rby - c.a.vx + c.a.w * c.ray,
+    y: c.b.vy + c.b.w * c.rbx - c.a.vy - c.a.w * c.rax
+  });
+  for (const c of contacts) {
+    const { a, b, nx, ny } = c, tx = -ny, ty = nx;
+    c.ima = a.asleep ? 0 : a.im; c.iia = a.asleep ? 0 : a.ii;
+    c.imb = b.asleep ? 0 : b.im; c.iib = b.asleep ? 0 : b.ii;
+    c.rax = c.x - a.x; c.ray = c.y - a.y; c.rbx = c.x - b.x; c.rby = c.y - b.y;
+    const mass = (ux, uy) => 1 / (c.ima + c.imb + c.iia * (c.rax * uy - c.ray * ux) ** 2 + c.iib * (c.rbx * uy - c.rby * ux) ** 2);
+    c.mn = mass(nx, ny); c.mt = mass(tx, ty);
+    const v = relative(c), vn = v.x * nx + v.y * ny;
+    c.target = Math.min(120, 48 * Math.max(0, c.pen - 0.5)) + (vn < -80 ? -0.15 * vn : 0);
+  }
+  for (const c of contacts) push(c, c.nx * c.pn - c.ny * c.pt, c.ny * c.pn + c.nx * c.pt);
+  for (let n = 0; n < 12; n++) for (const c of contacts) {
+    const tx = -c.ny, ty = c.nx;
+    let v = relative(c);
+    const limit = 0.55 * c.pn;
+    const pt = Math.max(-limit, Math.min(limit, c.pt - (v.x * tx + v.y * ty) * c.mt));
+    push(c, tx * (pt - c.pt), ty * (pt - c.pt));
+    c.pt = pt;
+    v = relative(c);
+    const pn = Math.max(0, c.pn + (c.target - v.x * c.nx - v.y * c.ny) * c.mn);
+    push(c, c.nx * (pn - c.pn), c.ny * (pn - c.pn));
+    c.pn = pn;
+  }
+  for (const c of contacts) {
+    c.a.hit = Math.max(c.a.hit || 0, c.pn * c.a.im);
+    c.b.hit = Math.max(c.b.hit, c.pn * c.b.im);
+    if (c.b.r) c.b.w *= 0.985; // stops the pigeon rolling forever
+  }
+
+  for (const b of bodies) {
+    if (b.asleep) continue;
+    b.x += b.vx * STEP; b.y += b.vy * STEP; b.a += b.w * STEP;
+    const calm = Math.hypot(b.vx, b.vy) < 8 && Math.abs(b.w) < 0.1;
+    b.still = calm ? b.still + STEP : 0;
+    if (b.still > 0.4) { b.asleep = true; b.vx = b.vy = b.w = 0; }
+  }
+}
+
+// ---- Sound: every effect is generated here, so there are no audio files ----
+let audio = null, speakers = null, resuming = false, lastKnock = 0, soundOn = loadSound();
+function loadSound() {
+  try { return localStorage.getItem("pigeon-sound") !== "off"; } catch { return true; }
+}
+function connectSpeakers() {
+  speakers = audio.createGain();
+  speakers.gain.value = VOLUME;
+  const limiter = audio.createDynamicsCompressor(); // keeps big crashes from distorting
+  speakers.connect(limiter).connect(audio.destination);
+}
+// Browsers only allow sound after the player touches the page.
+function allowSound() {
+  try {
+    if (!audio) { audio = new AudioContext(); connectSpeakers(); }
+    if (audio.state !== "running") {
+      resuming = true;
+      audio.resume().catch(() => {}).finally(() => resuming = false);
+    }
+  } catch { audio = null; } // no sound support: play on silently
+}
+for (const type of ["pointerdown", "pointerup", "keydown"]) addEventListener(type, allowSound, true);
+
+const canPlay = () => soundOn && audio && (audio.state === "running" || resuming);
+function fade(vol, start, time) {
+  const g = audio.createGain();
+  g.gain.setValueAtTime(0.0001, start);
+  g.gain.exponentialRampToValueAtTime(vol, start + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, start + time);
+  g.connect(speakers);
+  return g;
+}
+function tone(type, from, to, time, vol, delay = 0) {
+  const start = audio.currentTime + delay, o = audio.createOscillator();
+  o.type = type;
+  o.frequency.setValueAtTime(from, start);
+  o.frequency.exponentialRampToValueAtTime(to, start + time);
+  o.connect(fade(vol, start, time));
+  o.start(start); o.stop(start + time + 0.02);
+}
+function hiss(pitch, time, vol) {
+  const start = audio.currentTime, size = Math.ceil(audio.sampleRate * time);
+  const buffer = audio.createBuffer(1, size, audio.sampleRate), data = buffer.getChannelData(0);
+  for (let i = 0; i < size; i++) data[i] = Math.random() * 2 - 1;
+  const source = audio.createBufferSource(), filter = audio.createBiquadFilter();
+  source.buffer = buffer;
+  filter.type = "bandpass"; filter.frequency.value = pitch;
+  source.connect(filter).connect(fade(vol, start, time));
+  source.start(start);
+}
+const SOUNDS = {
+  stretch: amount => tone("triangle", 160 + amount * 220, 150 + amount * 220, 0.06, 0.4),
+  launch() { // twang, then an indignant coo
+    tone("triangle", 420, 110, 0.18, 0.5);
+    tone("sine", 460, 560, 0.12, 0.35, 0.1);
+    tone("sine", 560, 380, 0.24, 0.35, 0.22);
+  },
+  knock(force) {
+    tone("sine", 190, 80, 0.14, 0.25 + force * 1.0);
+    hiss(700, 0.09, 0.2 + force * 0.9);
+  },
+  owl() { // hollow plastic pop
+    tone("square", 720, 160, 0.16, 0.4);
+    tone("sine", 1100, 300, 0.2, 0.7);
+    hiss(2600, 0.12, 0.8);
+  },
+  grumble() { // the pigeon after a miss
+    tone("triangle", 250, 190, 0.16, 0.4);
+    tone("triangle", 220, 130, 0.3, 0.4, 0.17);
+  },
+  win() { [523, 659, 784, 1047].forEach((f, i) => tone("triangle", f, f, 0.22, 0.4, i * 0.11)); },
+  lose() { [392, 330, 247].forEach((f, i) => tone("triangle", f, f * 0.94, 0.3, 0.4, i * 0.2)); }
+};
+function play(name, value) { if (canPlay()) SOUNDS[name](value); }
+function playKnock(hit) { // hit is the hardest knock this step
+  if (hit < 60 || !canPlay() || audio.currentTime - lastKnock < 0.06) return;
+  lastKnock = audio.currentTime;
+  play("knock", Math.min(1, hit / 500));
+}
+const soundButton = document.getElementById("soundButton");
+function showSound() { soundButton.textContent = "Sound: " + (soundOn ? "on" : "off"); }
+soundButton.onclick = () => {
+  soundOn = !soundOn;
+  try { localStorage.setItem("pigeon-sound", soundOn ? "on" : "off"); } catch {}
+  showSound();
+  if (speakers) speakers.gain.value = soundOn ? VOLUME : 0; // also silences anything still playing
+  play("stretch", 1);
+};
+showSound();
+
+// ---- Game ----
+let level = 0, left, state, pull, flight, puffs, misses, owlsBefore, settled;
+// state: "aim" | "flying" | "won" | "lost"
+const owls = () => bodies.filter(b => b.kind === "owl").length;
+const panel = document.getElementById("panel"), message = document.getElementById("message"), next = document.getElementById("next");
+
+// Progress is the number of levels beaten, kept on this device. If the browser
+// blocks storage, the game still works and progress lasts until the page closes.
+let beaten = loadProgress(), paused = false;
+function loadProgress() {
+  try {
+    const n = Number(localStorage.getItem("pigeon-levels-beaten"));
+    return Number.isInteger(n) ? Math.max(0, Math.min(LEVELS.length, n)) : 0;
+  } catch { return 0; }
+}
+function saveProgress() {
+  try { localStorage.setItem("pigeon-levels-beaten", beaten); } catch {}
+}
+
+// ---- Level select ----
+const menu = document.getElementById("menu"), levelGrid = document.getElementById("levels");
+function openMenu() {
+  paused = true; // the game waits behind the menu
+  levelGrid.replaceChildren(...LEVELS.map((_, i) => {
+    const b = document.createElement("button"), note = document.createElement("small");
+    const done = i < beaten, open = UNLOCK_ALL || i <= beaten;
+    note.textContent = done ? "Beaten" : open ? "Play" : "Locked";
+    b.append(String(i + 1), note);
+    b.className = done ? "done" : "";
+    b.disabled = !open;
+    b.setAttribute("aria-label", "Level " + (i + 1) + ", " + note.textContent.toLowerCase());
+    b.onclick = () => { closeMenu(); startLevel(i); };
+    return b;
+  }));
+  menu.hidden = false;
+  levelGrid.children[level].focus();
+}
+function closeMenu() { menu.hidden = true; paused = false; }
+document.getElementById("openMenu").onclick = openMenu;
+document.getElementById("panelMenu").onclick = openMenu;
+document.getElementById("back").onclick = closeMenu;
+addEventListener("keydown", e => { if (e.key === "Escape" && !menu.hidden) closeMenu(); });
+
+function startLevel(n) {
+  level = n;
+  bodies = LEVELS[n].items.map(([kind, x, up, w = 30, h = 44]) => makeBox(kind, x, G - up, w, h));
+  memory = new Map();
+  left = LEVELS[n].pigeons;
+  misses = 0;
+  puffs = [];
+  panel.hidden = true;
+  readyPigeon();
+}
+function readyPigeon() {
+  bodies = bodies.filter(b => b.kind !== "pigeon");
+  state = "aim";
+  pull = null;
+}
+function launchSpeed() { return { x: -pull.x * POWER, y: -pull.y * POWER }; }
+function launch() {
+  const v = launchSpeed();
+  bodies.push(makePigeon(ANCHOR.x + pull.x, ANCHOR.y + pull.y, v.x, v.y));
+  left--;
+  owlsBefore = owls();
+  pull = null;
+  flight = 0;
+  settled = 0;
+  state = "flying";
+  play("launch");
+}
+function finish(won) {
+  state = won ? "won" : "lost";
+  play(won ? "win" : "lose");
+  if (won && level + 1 > beaten) { beaten = level + 1; saveProgress(); }
+  const last = level === LEVELS.length - 1;
+  message.textContent = !won ? "Out of pigeons!" : last ? "Every owl is down. The roof is yours!" : "Owls down!";
+  next.textContent = !won ? "Try again" : last ? "Play from the start" : "Next level";
+  panel.hidden = false;
+}
+next.onclick = () => startLevel(state === "won" ? (level + 1) % LEVELS.length : level);
+document.getElementById("retry").onclick = () => startLevel(level);
+
+function step() {
+  if (state === "aim") return;
+  physicsStep();
+  playKnock(Math.max(0, ...bodies.map(b => b.hit)));
+  const count = bodies.length;
+  bodies = bodies.filter(b => {
+    const out = b.x < -200 || b.x > W + 200;
+    const down = b.kind === "owl" && (b.hit > OWL_TOUGHNESS || Math.abs(b.a) > 1);
+    if (down) { puffs.push({ x: b.x, y: b.y, t: 0 }); play("owl"); }
+    return !out && !down;
+  });
+  if (bodies.length < count) bodies.forEach(wake); // something may have lost its support
+  if (state !== "flying") return;
+  flight += STEP;
+  settled = owls() === 0 || bodies.every(b => b.asleep) ? settled + STEP : 0;
+  if (settled > 0.6 || flight > 8) {
+    if (owls() === 0) finish(true);
+    else {
+      const missed = owls() === owlsBefore;
+      if (missed) misses++;
+      if (left === 0) finish(false);
+      else { readyPigeon(); if (missed) play("grumble"); }
+    }
+  }
+}
+
+// ---- Drawing ----
+const canvas = document.getElementById("game"), ctx = canvas.getContext("2d");
+
+function drawPigeon(x, y, angle, size = 1, anger = misses) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(angle); ctx.scale(size, size);
+  const shape = (color, draw) => { ctx.fillStyle = color; ctx.beginPath(); draw(); ctx.fill(); };
+  shape("#59637a", () => { ctx.moveTo(-10, -4); ctx.lineTo(-29, -8); ctx.lineTo(-27, 5); ctx.lineTo(-10, 9); }); // tail
+  shape("#8b96ab", () => ctx.ellipse(-2, 3, 18, 14, 0, 0, 7)); // body
+  shape("#59637a", () => ctx.ellipse(-7, 4, 11, 6, 0.25, 0, 7)); // wing
+  shape("#3f8f7a", () => ctx.ellipse(9, -3, 8, 10, 0.4, 0, 7)); // neck
+  shape("#8b96ab", () => ctx.arc(11, -11, 9, 0, 7)); // head
+  shape("#e9b44c", () => { ctx.moveTo(18, -13); ctx.lineTo(28, -8); ctx.lineTo(18, -6); }); // beak
+  shape("#f08a3c", () => ctx.arc(13, -12, 4, 0, 7)); // eye
+  shape("#1d2230", () => ctx.arc(14, -12, 1.8, 0, 7));
+  const slant = 3 + Math.min(anger, 3) * 1.5; // the brow gets crosser after each miss
+  ctx.strokeStyle = "#1d2230"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(6, -15 - slant); ctx.lineTo(18, -15); ctx.stroke();
+  ctx.restore();
+}
+function drawOwl(b) {
+  ctx.fillStyle = "#7a5b3e";
+  ctx.beginPath();
+  ctx.moveTo(-15, 22); ctx.lineTo(-15, -22); ctx.lineTo(-6, -15); ctx.lineTo(6, -15); ctx.lineTo(15, -22); ctx.lineTo(15, 22);
+  ctx.fill();
+  ctx.fillStyle = "#c7a67c"; ctx.fillRect(-9, 4, 18, 14);
+  for (const x of [-6.5, 6.5]) {
+    ctx.fillStyle = "#f7d95c"; ctx.beginPath(); ctx.arc(x, -7, 6, 0, 7); ctx.fill();
+    ctx.fillStyle = "#1d2230"; ctx.beginPath(); ctx.arc(x, -7, 2.5, 0, 7); ctx.fill();
+  }
+}
+function drawBody(b) {
+  if (b.kind === "pigeon") return drawPigeon(b.x, b.y, b.a);
+  ctx.save();
+  ctx.translate(b.x, b.y); ctx.rotate(b.a);
+  if (b.kind === "owl") drawOwl(b);
+  else {
+    ctx.fillStyle = b.kind === "crate" ? "#c58b4e" : "#d9a968";
+    ctx.fillRect(-b.hw, -b.hh, b.hw * 2, b.hh * 2);
+    ctx.strokeStyle = "#7d5228"; ctx.lineWidth = 2;
+    ctx.strokeRect(-b.hw + 1, -b.hh + 1, b.hw * 2 - 2, b.hh * 2 - 2);
+  }
+  ctx.restore();
+}
+function band(from, to) {
+  ctx.strokeStyle = "#a8401c"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.lineTo(to.x, to.y); ctx.stroke();
+}
+function draw() {
+  const k = canvas.width / W;
+  ctx.setTransform(k, 0, 0, k, 0, 0);
+  ctx.fillStyle = "#f3d9b8"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#e3bd9b"; // distant buildings
+  [[0, 210, 120], [140, 280, 90], [250, 180, 110], [390, 250, 130], [540, 200, 80], [640, 290, 120], [780, 170, 100], [900, 240, 60]]
+    .forEach(([x, y, w]) => ctx.fillRect(x, y, w, G - y));
+  ctx.fillStyle = "#6d5a5a"; ctx.fillRect(0, G, W, H - G);
+  ctx.fillStyle = "#574747"; ctx.fillRect(0, G, W, 8);
+
+  // The launcher is an old TV aerial with elastic between its arms.
+  const back = { x: ANCHOR.x + 14, y: ANCHOR.y - 6 }, front = { x: ANCHOR.x - 14, y: ANCHOR.y - 6 };
+  const held = state === "aim" ? { x: ANCHOR.x + (pull ? pull.x : 0), y: ANCHOR.y + (pull ? pull.y : 0) } : null;
+  ctx.strokeStyle = "#474f61"; ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.moveTo(ANCHOR.x, G); ctx.lineTo(ANCHOR.x, ANCHOR.y + 34);
+  ctx.moveTo(back.x, back.y); ctx.lineTo(back.x, ANCHOR.y + 34); ctx.lineTo(front.x, ANCHOR.y + 34); ctx.lineTo(front.x, front.y);
+  ctx.stroke();
+  if (held) {
+    if (pull) {
+      const v = launchSpeed();
+      ctx.fillStyle = "#2b3140";
+      for (let i = 1; i <= 12; i++) {
+        const t = PREVIEW_TIME * i / 12;
+        ctx.beginPath(); ctx.arc(held.x + v.x * t, held.y + v.y * t + GRAVITY * t * t / 2, 3.5, 0, 7); ctx.fill();
+      }
+    }
+    band(back, held); drawPigeon(held.x, held.y, 0); band(front, held);
+  } else band(back, front);
+
+  bodies.forEach(drawBody);
+  for (const p of puffs) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / 0.6);
+    ctx.fillStyle = "#7a5b3e";
+    for (let i = 0; i < 8; i++) {
+      const d = 12 + p.t * 90, a = i * Math.PI / 4;
+      ctx.fillRect(p.x + Math.cos(a) * d - 4, p.y + Math.sin(a) * d - 4, 8, 8);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  const waiting = state === "aim" ? left - 1 : left;
+  for (let i = 0; i < waiting; i++) drawPigeon(105 - i * 40, G - 12, 0, 0.7);
+  ctx.fillStyle = "#2b3140"; ctx.textAlign = "left"; ctx.font = "bold 20px system-ui, sans-serif";
+  ctx.fillText("Level " + (level + 1) + " of " + LEVELS.length, 20, 34);
+  ctx.font = "18px system-ui, sans-serif";
+  ctx.fillText("Owls left: " + owls(), 20, 60);
+  if (level === 0 && state === "aim" && left === LEVELS[0].pigeons && !pull) {
+    ctx.fillText("Drag the pigeon back, then let go. Knock over every plastic owl.", 20, 110);
+  }
+}
+
+// ---- Input ----
+let pointer = null;
+function world(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+function aim(e) {
+  const p = world(e);
+  let x = p.x - ANCHOR.x, y = p.y - ANCHOR.y;
+  const d = Math.hypot(x, y), s = d > MAX_PULL ? MAX_PULL / d : 1;
+  const notch = q => q ? Math.floor(Math.hypot(q.x, q.y) / 14) : 0, before = notch(pull);
+  pull = { x: x * s, y: Math.min(y * s, G - R - ANCHOR.y) };
+  if (notch(pull) !== before) play("stretch", Math.hypot(pull.x, pull.y) / MAX_PULL); // a creak every few steps
+}
+canvas.addEventListener("pointerdown", e => {
+  const p = world(e);
+  if (state !== "aim" || pointer !== null || e.button !== 0 || Math.hypot(p.x - ANCHOR.x, p.y - ANCHOR.y) > 70) return;
+  pointer = e.pointerId;
+  try { canvas.setPointerCapture(pointer); } catch {}
+  aim(e);
+});
+canvas.addEventListener("pointermove", e => { if (e.pointerId === pointer && state === "aim") aim(e); });
+canvas.addEventListener("pointerup", e => {
+  if (e.pointerId !== pointer) return;
+  pointer = null;
+  if (state !== "aim" || !pull) return;
+  if (Math.hypot(pull.x, pull.y) < 20) pull = null; else launch(); // a tiny pull cancels
+});
+canvas.addEventListener("pointercancel", e => { if (e.pointerId === pointer) { pointer = null; pull = null; } });
+
+function resize() {
+  const s = Math.min(innerWidth / W, innerHeight / H), dpr = window.devicePixelRatio || 1;
+  document.getElementById("stage").style.setProperty("--s", s);
+  canvas.style.width = W * s + "px"; canvas.style.height = H * s + "px";
+  canvas.width = Math.round(W * s * dpr); canvas.height = Math.round(H * s * dpr);
+}
+addEventListener("resize", resize);
+
+let lastTime = 0, owed = 0;
+function frame(now) {
+  const dt = Math.min((now - lastTime) / 1000, 1 / 20); // no big jumps after a pause
+  lastTime = now;
+  if (!paused) {
+    for (owed += dt; owed >= STEP; owed -= STEP) step();
+    puffs.forEach(p => p.t += dt);
+  }
+  puffs = puffs.filter(p => p.t < 0.6);
+  draw();
+  requestAnimationFrame(frame);
+}
+resize();
+startLevel(beaten % LEVELS.length); // the next unbeaten level, or level 1 if all are beaten
+if (beaten > 0) openMenu();          // new players go straight into level 1
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
